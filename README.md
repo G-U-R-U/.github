@@ -13,7 +13,7 @@ secrets or internal details in it.
 | Workflow | What it does | Inputs |
 | --- | --- | --- |
 | `assign-owner.yml` | Assigns the owner to the issue or pull request. Skips runs Dependabot started. | `owner` (default `manouk-van-draanen`) |
-| `dependabot-merge.yml` | Merges a Dependabot pull request for `uv.lock` after CI passed on it, if every update is a minor or patch release. Majors, updates with no stated type and every GitHub Actions update wait for the owner. | `min-jobs` (required) |
+| `dependabot-merge.yml` | Merges a Dependabot pull request for `uv.lock` after CI passed on it, if every update is a minor or patch release or a raised lower bound of `uv_build`. Majors, other updates with no stated type and every GitHub Actions update wait for the owner. | `min-jobs` (required) |
 | `gitleaks.yml` | Scans the full Git history of the calling repository for secrets. | none |
 
 None of the workflows needs a secret from the caller.
@@ -27,8 +27,8 @@ Notes:
 - `dependabot-merge.yml` needs `actions: read`, `contents: write` and `pull-requests: write`. The
   caller runs on `workflow_run` of its CI workflow, because a CI run that Dependabot starts gets a
   read-only token. `min-jobs` is how many jobs that CI run has on a Dependabot pull request; a run
-  with fewer, or with any job that didn't succeed, is left for the owner. The `concurrency` block
-  is workflow-level, so it has to be in the caller. The workflow file's header lists every check.
+  with fewer, or with any job that didn't succeed, is left for the owner. Keep the `concurrency`
+  block at the top of the caller, so it holds back whole runs. The workflow file's header lists every check.
 - Pair it with a `cooldown` in the calling repository's `dependabot.yml`, so a version update
   waits until the release is a few days old. Repositories that only update GitHub Actions need
   the cooldown but not this workflow: Actions updates always wait for the owner.
@@ -78,8 +78,8 @@ on:
 
 permissions: {}
 
-# Workflow-level, so it can't be in the called workflow: one merge at a time, and queue: max
-# keeps every pending run instead of replacing it with a newer one.
+# At the top of the caller, so it holds back whole runs: one merge at a time, and queue: max keeps
+# every pending run instead of replacing it with a newer one.
 concurrency:
   group: dependabot-merge
   cancel-in-progress: false

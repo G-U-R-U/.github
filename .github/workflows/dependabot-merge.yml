@@ -15,7 +15,7 @@
 # github.event is the caller's event and github.repository and github.token are the caller's, so
 # the checks below read the caller's CI run and pull request. The caller's job must grant the
 # permissions this job lists: a called workflow can't get more than its caller. The concurrency
-# block must be in the caller too, because it is workflow-level: one merge at a time, so two
+# block goes at the top of the caller, so it holds back whole runs: one merge at a time, so two
 # updates finishing together don't race on main. Every CI completion starts the caller, nightly
 # and other pull requests too, and by default a newer run replaces a pending one; queue: max keeps
 # up to 100 pending runs, so none is dropped. Caller:
