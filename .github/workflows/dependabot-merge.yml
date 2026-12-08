@@ -104,11 +104,11 @@ jobs:
           [[ "$MIN_JOBS" =~ ^[0-9]+$ ]] && [ "$MIN_JOBS" -ge 1 ] \
             || { echo "::error::min-jobs must be a whole number of at least 1, not '$MIN_JOBS'"; exit 1; }
 
-          # Every job of the CI run succeeded (its latest attempt).
-          conclusions=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '[.jobs[].conclusion]')
-          total=$(jq 'length' <<<"$conclusions")
-          passed=$(jq '[.[] | select(. == "success")] | length' <<<"$conclusions")
+          # Every job of the CI run succeeded (its latest attempt), on every page of jobs.
+          conclusions=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | .conclusion // "none"')
+          total=$(grep -c . <<<"$conclusions" || true)
+          passed=$(grep -cx success <<<"$conclusions" || true)
           [ "$total" -ge "$MIN_JOBS" ] && [ "$passed" -eq "$total" ] \
             || leave "$passed of $total CI jobs succeeded (at least $MIN_JOBS needed)"
 
@@ -145,11 +145,26 @@ jobs:
           [ "$others" -eq 0 ] \
             || leave "#$pr: it changes files other than uv.lock and pyproject.toml"
 
-          # uv_build's requirement in [build-system], at a commit: its upper bound is kept by hand.
+          # The upper bound of uv_build's requirement in [build-system].requires, at a commit: the
+          # owner keeps it by hand. The TOML is parsed, so a comment or another table can't stand
+          # in for it. No output (and exit 1) unless there is exactly one uv_build requirement
+          # with exactly one "<" bound.
           uv_build_upper() {
             gh api "repos/$REPO/contents/pyproject.toml?ref=$1" \
               -H "Accept: application/vnd.github.raw" \
-              | grep -oE '"uv_build>=[0-9.]+,<[0-9.]+"' | sed -E 's/.*,<([0-9.]+)"/\1/'
+              | python3 -I -c '
+          import re, sys, tomllib
+          requires = tomllib.loads(sys.stdin.read()).get("build-system", {}).get("requires", [])
+          name = re.compile(r"\s*uv[-_.]build(?![A-Za-z0-9._-])", re.IGNORECASE)
+          found = [r for r in requires if isinstance(r, str) and name.match(r)]
+          if len(found) != 1:
+              sys.exit(1)
+          specifiers = name.sub("", found[0], count=1).split(";")[0].split(",")
+          upper = [s.strip()[1:].strip() for s in specifiers if re.match(r"\s*<(?!=)", s)]
+          if len(upper) != 1 or not upper[0]:
+              sys.exit(1)
+          print(upper[0])
+          '
           }
           while read -r name type; do
             if [ "$name" = "uv-build" ]; then
