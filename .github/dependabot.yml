@@ -8,6 +8,10 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    # A version update waits until the release is 7 days old, so a hijacked or broken release is
+    # likely found and pulled first. Security updates don't wait.
+    cooldown:
+      default-days: 7
     # Workflows started by Dependabot can't assign anyone, so Dependabot does it itself.
     assignees: ["manouk-van-draanen"]
     commit-message:
