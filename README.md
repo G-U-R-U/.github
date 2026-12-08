@@ -28,7 +28,8 @@ Notes:
   caller runs on `workflow_run` of its CI workflow, because a CI run that Dependabot starts gets a
   read-only token. `min-jobs` is how many jobs that CI run has on a Dependabot pull request; a run
   with fewer, or with any job that didn't succeed, is left for the owner. Keep the `concurrency`
-  block at the top of the caller, so it holds back whole runs. The workflow file's header lists every check.
+  block at the top of the caller, so it holds back whole runs. The workflow file's header lists
+  every check.
 - Pair it with a `cooldown` in the calling repository's `dependabot.yml`, so a version update
   waits until the release is a few days old. Repositories that only update GitHub Actions need
   the cooldown but not this workflow: Actions updates always wait for the owner.
