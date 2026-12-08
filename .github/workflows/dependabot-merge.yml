@@ -1,0 +1,193 @@
+# Reusable workflow: merges a Dependabot pull request for uv.lock after the caller's CI has passed
+# on it, if every update in it is a minor or patch release, or a raised lower bound of uv_build.
+# Anything else waits for the owner: a major update, another update whose type Dependabot doesn't
+# state, and every GitHub Actions update. An Actions update changes workflow files, which
+# GITHUB_TOKEN can't be allowed to change, and a hijacked action would run with the repository's
+# secrets. The owner's exception to "the owner alone merges".
+#
+# Why workflow_run: a pull_request run that Dependabot starts gets a read-only GITHUB_TOKEN, and
+# its permissions block can't raise it, so CI itself can't merge. A workflow_run workflow runs from
+# main with a token of its own, and this one never checks out or runs the pull request's code.
+# Why not GitHub's own auto-merge: a private repository on the free plan has no branch protection
+# or rulesets that could make it wait for CI.
+#
+# The caller runs on workflow_run (completed) of its CI workflow. In a called workflow,
+# github.event is the caller's event and github.repository and github.token are the caller's, so
+# the checks below read the caller's CI run and pull request. The caller's job must grant the
+# permissions this job lists: a called workflow can't get more than its caller. The concurrency
+# block goes at the top of the caller, so it holds back whole runs: one merge at a time, so two
+# updates finishing together don't race on main. Every CI completion starts the caller, nightly
+# and other pull requests too, and by default a newer run replaces a pending one; queue: max keeps
+# up to 100 pending runs, so none is dropped. Caller:
+#
+#   name: Merge Dependabot update
+#   on:
+#     workflow_run:
+#       workflows: [CI]
+#       types: [completed]
+#   permissions: {}
+#   concurrency:
+#     group: dependabot-merge
+#     cancel-in-progress: false
+#     queue: max
+#   jobs:
+#     merge:
+#       permissions:
+#         actions: read
+#         contents: write
+#         pull-requests: write
+#       uses: G-U-R-U/.github/.github/workflows/dependabot-merge.yml@<sha> # vX.Y.Z
+#       with:
+#         min-jobs: 4
+#
+# Every check reads GitHub's API, never text the pull request could have changed after CI ran:
+# - the CI run was a pull_request run started by Dependabot, in the caller's repository, and every
+#   one of its jobs succeeded (at least min-jobs; a skipped or cancelled job leaves the merge to
+#   the owner). A re-run of that run by the owner keeps Dependabot as its actor, so it merges too;
+# - the commit CI checked is the head of exactly one open pull request to main, opened by
+#   Dependabot from a dependabot/uv/ branch, and the pull request holds only that commit;
+# - that commit is Dependabot's own, with a verified signature, and its message's
+#   updated-dependencies list gives every update an update-type of semver-minor or semver-patch,
+#   except uv-build, which Dependabot lists without one when it raises the lower bound in
+#   pyproject.toml. Any uv-build update is accepted only if the upper bound, which the owner
+#   keeps by hand, is the same on the pull request's base and head (the owner's decision of
+#   2026-12-08). A repository with no uv_build in [build-system] gets no uv-build updates;
+# - the pull request changes no file but uv.lock and pyproject.toml;
+# - --match-head-commit merges only that commit, so a later push leaves the merge to the owner.
+# When a check fails, the job still succeeds and logs a "Left for the owner" line.
+# A merge made with GITHUB_TOKEN starts no workflow, so main, including two updates merged the
+# same day, is next checked by the caller's next CI run on main (a nightly run, for example).
+name: Merge Dependabot update
+
+on:
+  workflow_call:
+    inputs:
+      min-jobs:
+        description: >-
+          How many jobs a CI run on a Dependabot pull request has in the caller. A run with fewer
+          jobs, for example because one was skipped, is left for the owner. At least 1.
+        type: number
+        required: true
+
+permissions: {}
+
+jobs:
+  merge:
+    name: Merge Dependabot update
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The caller's job must grant these too.
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      # No checkout: the job only calls the GitHub API and never runs code from the pull request.
+      - name: Merge a minor or patch update of uv.lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MIN_JOBS: ${{ inputs.min-jobs }}
+        run: |
+          set -euo pipefail
+          leave() { echo "Left for the owner: $1"; exit 0; }
+
+          # A caller with min-jobs below 1 would let a CI run with no jobs through.
+          [[ "$MIN_JOBS" =~ ^[0-9]+$ ]] && [ "$MIN_JOBS" -ge 1 ] \
+            || { echo "::error::min-jobs must be a whole number of at least 1, not '$MIN_JOBS'"; exit 1; }
+
+          # Every job of the CI run succeeded (its latest attempt), on every page of jobs.
+          conclusions=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | .conclusion // "none"')
+          total=$(grep -c . <<<"$conclusions" || true)
+          passed=$(grep -cx success <<<"$conclusions" || true)
+          [ "$total" -ge "$MIN_JOBS" ] && [ "$passed" -eq "$total" ] \
+            || leave "$passed of $total CI jobs succeeded (at least $MIN_JOBS needed)"
+
+          # Exactly one open pull request to main has this commit as its head: Dependabot's, for uv.
+          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '[.[]
+            | select(.state == "open" and .base.ref == "main" and .head.sha == env.HEAD_SHA
+                     and .user.login == "dependabot[bot]"
+                     and (.head.ref | startswith("dependabot/uv/")))
+            | .number]')
+          [ "$(jq 'length' <<<"$prs")" -eq 1 ] \
+            || leave "no single open Dependabot uv.lock pull request for $HEAD_SHA"
+          pr=$(jq '.[0]' <<<"$prs")
+          # Dependabot's pull requests hold one commit, the one checked below.
+          [ "$(gh api "repos/$REPO/pulls/$pr" --jq '.commits')" -eq 1 ] \
+            || leave "#$pr: it holds more than one commit"
+
+          # The commit is Dependabot's, signed, and every update in it is minor or patch.
+          commit=$(gh api "repos/$REPO/commits/$HEAD_SHA")
+          [ "$(jq -r '.author.login' <<<"$commit")" = "dependabot[bot]" ] \
+            || leave "#$pr: the head commit isn't Dependabot's"
+          [ "$(jq -r '.commit.verification.verified' <<<"$commit")" = "true" ] \
+            || leave "#$pr: the head commit's signature isn't verified"
+          message=$(jq -r '.commit.message' <<<"$commit")
+          # One line per update: its name and its update-type ("none" when Dependabot gives none).
+          updates=$(awk '
+            /^- dependency-name: / { if (name != "") print name, type; name = $3; type = "none" }
+            /^  update-type: / { type = $2 }
+            END { if (name != "") print name, type }' <<<"$message")
+          [ -n "$updates" ] || leave "#$pr: the commit lists no updates"
+
+          # The pull request changes only uv.lock and pyproject.toml.
+          others=$(gh api "repos/$REPO/pulls/$pr/files?per_page=100" --jq '[.[].filename
+            | select(. != "uv.lock" and . != "pyproject.toml")] | length')
+          [ "$others" -eq 0 ] \
+            || leave "#$pr: it changes files other than uv.lock and pyproject.toml"
+
+          # The upper bound of uv_build's requirement in [build-system].requires, at a commit: the
+          # owner keeps it by hand. The TOML is parsed, so a comment or another table can't stand
+          # in for it. No output (and exit 1) unless there is exactly one uv_build requirement
+          # with exactly one "<" bound.
+          uv_build_upper() {
+            gh api "repos/$REPO/contents/pyproject.toml?ref=$1" \
+              -H "Accept: application/vnd.github.raw" \
+              | python3 -I -c '
+          import re, sys, tomllib
+          requires = tomllib.loads(sys.stdin.read()).get("build-system", {}).get("requires", [])
+          name = re.compile(r"\s*uv[-_.]build(?![A-Za-z0-9._-])", re.IGNORECASE)
+          found = [r for r in requires if isinstance(r, str) and name.match(r)]
+          if len(found) != 1:
+              sys.exit(1)
+          specifiers = name.sub("", found[0], count=1).split(";")[0].split(",")
+          upper = [s.strip()[1:].strip() for s in specifiers if re.match(r"\s*<(?!=)", s)]
+          if len(upper) != 1 or not upper[0]:
+              sys.exit(1)
+          print(upper[0])
+          '
+          }
+          while read -r name type; do
+            if [ "$name" = "uv-build" ]; then
+              # The owner's decision of 2026-12-08: a raised lower bound of uv_build is safe,
+              # because uv already builds with the newest uv_build below the upper bound.
+              # Dependabot gives it no update-type. Whatever its type, the upper bound, which the
+              # owner keeps by hand, must not move.
+              case "$type" in
+                none | version-update:semver-minor | version-update:semver-patch) ;;
+                *) leave "#$pr: uv-build is a $type update" ;;
+              esac
+              base=$(gh api "repos/$REPO/pulls/$pr" --jq '.base.sha' </dev/null)
+              before=$(uv_build_upper "$base" </dev/null || true)
+              after=$(uv_build_upper "$HEAD_SHA" </dev/null || true)
+              [ -n "$before" ] && [ "$before" = "$after" ] \
+                || leave "#$pr: uv_build's upper bound isn't the same ('$before' to '$after')"
+              continue
+            fi
+            case "$type" in
+              version-update:semver-minor | version-update:semver-patch) ;;
+              *) leave "#$pr: $name is a $type update" ;;
+            esac
+          done <<<"$updates"
+
+          gh pr merge "$pr" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"
+          echo "Merged #$pr ($(wc -l <<<"$updates") updates)."
